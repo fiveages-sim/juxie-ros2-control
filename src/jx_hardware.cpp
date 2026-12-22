@@ -80,8 +80,15 @@ hardware_interface::CallbackReturn JxHardware::on_init(
     motor_ids_str.erase(std::remove(motor_ids_str.begin(), motor_ids_str.end(), ']'), motor_ids_str.end());
     std::istringstream iss_ids(motor_ids_str);
     std::string token;
+    motor_ids_.clear();
     while (std::getline(iss_ids, token, ',')) {
         motor_ids_.push_back(static_cast<uint8_t>(std::stoi(token)));
+    }
+    if (motor_ids_.size() != info_.joints.size()) {
+        RCLCPP_ERROR(get_node()->get_logger(),
+                     "Parameter 'motor_ids' count (%zu) does not match joints count (%zu) on %s",
+                     motor_ids_.size(), info_.joints.size(), can_interface_.c_str());
+        return hardware_interface::CallbackReturn::ERROR;
     }
 
     // 初始化数据存储
