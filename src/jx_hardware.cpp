@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <poll.h>
+#include <unistd.h>
 
 namespace juxie_ros2_control {
 
@@ -47,6 +48,25 @@ hardware_interface::CallbackReturn JxHardware::on_init(
     };
     error_pub_ = get_node()->create_publisher<std_msgs::msg::Int64>("/Base_HardwareError", 10);
     RCLCPP_INFO(get_node()->get_logger(), "Error publisher created on /Base_HardwareError");
+    if (!get_node()->has_parameter("firmware_versions")) {
+        get_node()->declare_parameter<std::vector<std::string>>(
+            "firmware_versions", std::vector<std::string>{});
+    }
+    param_callback_handle_ = get_node()->add_on_set_parameters_callback(
+        [this](const std::vector<rclcpp::Parameter>& parameters) {
+            rcl_interfaces::msg::SetParametersResult result;
+            result.successful = true;
+            for (const auto& parameter : parameters) {
+                if (parameter.get_name() == "firmware_versions" &&
+                    firmware_param_writer_thread_.load(std::memory_order_acquire) !=
+                        std::this_thread::get_id()) {
+                    result.successful = false;
+                    result.reason = "firmware_versions is read-only";
+                    break;
+                }
+            }
+            return result;
+        });
     // 解析核心参数
     can_interface_ = get_param("can_interface", "can0");
     control_period_ms_ = std::stof(get_param("control_period_ms", "1")); // 默认1ms=1000Hz
@@ -156,6 +176,10 @@ hardware_interface::CallbackReturn JxHardware::on_activate(
         ::close(can_socket_);
         return hardware_interface::CallbackReturn::ERROR;
     }   
+
+    // 在启动实时控制线程前读取各电机固件版本并更新只读 ROS 参数（总线空闲、无线程竞争）
+    readFirmwareVersions();
+    publishFirmwareVersionsParameter();
     
     // 初始化命令缓冲区（从当前反馈起步，避免首帧跃迁）
     for (size_t i = 0; i < joint_position_commands_.size(); ++i) {
@@ -344,6 +368,224 @@ bool JxHardware::sendSyncFrame() {
 
     RCLCPP_INFO(get_node()->get_logger(), "Sync frame sent (ID: 0x%X)", SYNC_FRAME_ID);
     return true;
+}
+
+// === 发送 CANopen SDO 请求帧（CAN FD 无 BRS，与驱动其余报文一致）===
+bool JxHardware::sendSdoRequest(uint8_t node_id, const uint8_t data[8]) {
+    if (can_socket_ < 0 || node_id == 0 || node_id > 127 || data == nullptr) {
+        return false;
+    }
+    struct canfd_frame frame{};
+    frame.can_id = static_cast<canid_t>(0x600U + node_id);
+    frame.len = 8;
+    frame.flags = 0;
+    std::memcpy(frame.data, data, 8);
+    return ::write(can_socket_, &frame, CANFD_MTU) == static_cast<ssize_t>(CANFD_MTU);
+}
+
+// === 读取 CANopen 字符串对象（兼容 Expedited 和 Segmented Upload）===
+std::optional<std::string> JxHardware::sdoReadString(
+    uint8_t node_id, uint16_t index, uint8_t subindex, int timeout_ms) {
+    if (can_socket_ < 0 || node_id == 0 || node_id > 127 || timeout_ms <= 0) {
+        return std::nullopt;
+    }
+
+    auto trimTrailingNul = [](std::string& s) {
+        while (!s.empty() && s.back() == '\0') {
+            s.pop_back();
+        }
+    };
+
+    auto readFrameUntil = [this](struct canfd_frame& out,
+                                 std::chrono::steady_clock::time_point deadline) -> bool {
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now()).count();
+            if (remaining_ms <= 0) {
+                break;
+            }
+            struct pollfd pfd{};
+            pfd.fd = can_socket_;
+            pfd.events = POLLIN;
+            const int poll_ms = static_cast<int>(std::min<int64_t>(remaining_ms, 10));
+            if (::poll(&pfd, 1, poll_ms) <= 0) {
+                continue;
+            }
+            const ssize_t nbytes = ::read(can_socket_, &out, sizeof(out));
+            if (nbytes <= 0) {
+                if (nbytes < 0 &&
+                    (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                    continue;
+                }
+                continue;
+            }
+            const bool is_classic = (nbytes == static_cast<ssize_t>(CAN_MTU)) && (out.len <= 8);
+            const bool is_fd = (nbytes == static_cast<ssize_t>(CANFD_MTU)) && (out.len <= 64);
+            if ((!is_classic && !is_fd) || (out.can_id & (CAN_RTR_FLAG | CAN_ERR_FLAG)) != 0) {
+                continue;
+            }
+            out.can_id &= CAN_EFF_MASK;
+            return true;
+        }
+        return false;
+    };
+
+    const uint8_t idx_lo = static_cast<uint8_t>(index & 0xFFU);
+    const uint8_t idx_hi = static_cast<uint8_t>((index >> 8) & 0xFFU);
+    const uint32_t cob_rsp = 0x580U + node_id;
+    const uint8_t init_req[8] = {0x40, idx_lo, idx_hi, subindex, 0, 0, 0, 0};
+    if (!sendSdoRequest(node_id, init_req)) {
+        return std::nullopt;
+    }
+
+    const auto timeout = std::chrono::milliseconds(timeout_ms);
+    const auto init_deadline = std::chrono::steady_clock::now() + timeout;
+
+    bool has_size = false;
+    uint32_t expected_size = 0;
+    bool initiate_received = false;
+
+    while (std::chrono::steady_clock::now() < init_deadline) {
+        struct canfd_frame frame{};
+        if (!readFrameUntil(frame, init_deadline)) {
+            break;
+        }
+        if (frame.can_id != cob_rsp || frame.len < 8) {
+            continue;
+        }
+        if (frame.data[1] != idx_lo || frame.data[2] != idx_hi || frame.data[3] != subindex) {
+            continue;
+        }
+
+        const uint8_t cs = frame.data[0];
+        if (cs == 0x80) {
+            return std::nullopt;
+        }
+        if ((cs & 0xE2) == 0x42) {
+            const size_t count =
+                (cs & 0x01) ? (4u - static_cast<size_t>((cs >> 2) & 0x03)) : 4u;
+            std::string value(reinterpret_cast<const char*>(frame.data + 4), count);
+            trimTrailingNul(value);
+            return value;
+        }
+        if ((cs & 0xE2) == 0x40) {
+            has_size = (cs & 0x01) != 0;
+            expected_size = static_cast<uint32_t>(frame.data[4]) |
+                            (static_cast<uint32_t>(frame.data[5]) << 8) |
+                            (static_cast<uint32_t>(frame.data[6]) << 16) |
+                            (static_cast<uint32_t>(frame.data[7]) << 24);
+            initiate_received = true;
+            break;
+        }
+        return std::nullopt;
+    }
+
+    if (!initiate_received) {
+        return std::nullopt;
+    }
+
+    constexpr int kMaxSdoSegments = 16;
+    std::string payload;
+    uint8_t toggle = 0;
+
+    for (int segment = 0; segment < kMaxSdoSegments; ++segment) {
+        const uint8_t seg_req[8] = {
+            static_cast<uint8_t>(toggle ? 0x70 : 0x60), 0, 0, 0, 0, 0, 0, 0};
+        if (!sendSdoRequest(node_id, seg_req)) {
+            return std::nullopt;
+        }
+
+        const auto seg_deadline = std::chrono::steady_clock::now() + timeout;
+        bool seg_received = false;
+
+        while (std::chrono::steady_clock::now() < seg_deadline) {
+            struct canfd_frame frame{};
+            if (!readFrameUntil(frame, seg_deadline)) {
+                break;
+            }
+            if (frame.can_id != cob_rsp || frame.len < 8) {
+                continue;
+            }
+
+            const uint8_t cs = frame.data[0];
+            if (cs == 0x80) {
+                return std::nullopt;
+            }
+            if ((cs & 0xE0) != 0x00 || ((cs >> 4) & 0x01) != toggle) {
+                return std::nullopt;
+            }
+
+            const bool last = (cs & 0x01) != 0;
+            const size_t unused = last ? static_cast<size_t>((cs >> 1) & 0x07) : 0u;
+            if (unused > 7u) {
+                return std::nullopt;
+            }
+            const size_t valid = 7u - unused;
+            payload.append(reinterpret_cast<const char*>(frame.data + 1), valid);
+
+            if (last) {
+                if (has_size && payload.size() > static_cast<size_t>(expected_size)) {
+                    payload.resize(static_cast<size_t>(expected_size));
+                }
+                trimTrailingNul(payload);
+                return payload;
+            }
+
+            toggle ^= 1;
+            seg_received = true;
+            break;
+        }
+
+        if (!seg_received) {
+            return std::nullopt;
+        }
+    }
+
+    return std::nullopt;
+}
+
+void JxHardware::readFirmwareVersions() {
+    firmware_versions_.assign(motor_ids_.size(), "unknown");
+    std::ostringstream summary;
+    for (size_t i = 0; i < motor_ids_.size(); ++i) {
+        const uint8_t node = motor_ids_[i];
+        const auto version =
+            sdoReadString(node, SDO_OBJ_SOFTWARE_VERSION, SDO_SUB_SOFTWARE_VERSION, SDO_TIMEOUT_MS);
+        if (version && !version->empty()) {
+            firmware_versions_[i] = *version;
+        } else {
+            RCLCPP_WARN(
+                get_node()->get_logger(),
+                "Failed to read firmware version (0x100A:00) for joint '%s' (motor_id=%u); using 'unknown'",
+                info_.joints[i].name.c_str(), node);
+        }
+        if (i > 0) {
+            summary << ", ";
+        }
+        summary << info_.joints[i].name << "(id=" << static_cast<unsigned>(node)
+                << ")=" << firmware_versions_[i];
+    }
+    RCLCPP_INFO(
+        get_node()->get_logger(), "Juxie firmware versions: interface=%s [%s]",
+        can_interface_.c_str(), summary.str().c_str());
+}
+
+void JxHardware::publishFirmwareVersionsParameter() {
+    struct WriterGuard {
+        std::atomic<std::thread::id>& slot;
+        explicit WriterGuard(std::atomic<std::thread::id>& target) : slot(target) {
+            slot.store(std::this_thread::get_id(), std::memory_order_release);
+        }
+        ~WriterGuard() { slot.store(std::thread::id{}, std::memory_order_release); }
+    } guard(firmware_param_writer_thread_);
+
+    const auto result = get_node()->set_parameter(
+        rclcpp::Parameter("firmware_versions", firmware_versions_));
+    if (!result.successful) {
+        RCLCPP_WARN(
+            get_node()->get_logger(),
+            "Failed to update ROS parameter 'firmware_versions': %s", result.reason.c_str());
+    }
 }
 
 // === 发送多控帧（协议0x200，控制多个电机）===
