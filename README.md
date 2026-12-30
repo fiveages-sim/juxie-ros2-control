@@ -37,6 +37,21 @@ source install/setup.bash
 - `max_position_step_nct` (int, 默认: `25`): 每个发送周期允许的最大位置增量（nct）。
 - `max_position_accel_nct` (int, 默认: `5`): 相邻两帧指令速度(delta)的最大变化量（nct/cycle²），用于加减速兜底；
 
+## 运行时 ROS 参数
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `firmware_versions`（位于硬件组件节点如 `/juxie_body` 或 `/juxie_waist`、`/juxie_head`） | `string_array`（只读保护） | 激活时（启动控制线程前）通过 CANopen SDO（CAN FD 无 BRS）读取各电机 `0x100A:00` 固件版本，按 `motor_ids` 顺序排列；兼容 Expedited 和 Segmented Upload；单轴读取失败不阻断上电并填 `"unknown"`；拒绝外部 `ros2 param set` 修改 |
+
+查询示例：
+
+```bash
+ros2 param get /juxie_body firmware_versions
+# 双 CAN 模式：
+ros2 param get /juxie_waist firmware_versions
+ros2 param get /juxie_head firmware_versions
+```
+
 ## 使用示例
 
 ### 1. 在 URDF/Xacro 中配置硬件接口

@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 #include <atomic>
+#include <optional>
 #include <thread>
 #include <mutex>
 #include <net/if.h>
@@ -62,6 +63,9 @@ private:
     static constexpr uint8_t CTRL_WORD_CSP_CLEAR = CTRL_WORD_CSP | CTRL_CLEAR_ERROR;
     // === 新协议适配 END ===
     static constexpr uint8_t MAX_MOTOR_COUNT = 8;          // 多控帧最多支持8个电机
+    static constexpr uint16_t SDO_OBJ_SOFTWARE_VERSION = 0x100A; // CiA 301 软件/固件版本对象索引
+    static constexpr uint8_t SDO_SUB_SOFTWARE_VERSION = 0x00;    // 软件/固件版本子索引
+    static constexpr int SDO_TIMEOUT_MS = 150;                   // 单次 SDO 通信超时（毫秒）
 
     // 配置参数
     std::string can_interface_;        // CAN接口名（默认can0）
@@ -99,6 +103,10 @@ private:
     std::thread control_thread_;        // 周期性发送多控帧的线程
     // 异常发布相关
     rclcpp::Publisher<std_msgs::msg::Int64>::SharedPtr error_pub_;
+    // 固件版本参数（仅通过 WriterGuard 放行内部写入，拒绝外部 ros2 param set）
+    std::vector<std::string> firmware_versions_;
+    std::atomic<std::thread::id> firmware_param_writer_thread_{};
+    rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_callback_handle_;
     // 在严格检查阶段首次锁定反馈帧长度，后续沿用该长度做校验
     uint8_t locked_feedback_len_ = 0;
 
@@ -113,5 +121,10 @@ private:
     void parseAndReportEmergencyFrame(uint8_t motor_id, const canfd_frame& frame);
     bool sendMultiMotorCommand();       // 发送多控帧
     bool sendSyncFrame();               // 发送同步帧
+    bool sendSdoRequest(uint8_t node_id, const uint8_t data[8]);
+    std::optional<std::string> sdoReadString(
+        uint8_t node_id, uint16_t index, uint8_t subindex = 0, int timeout_ms = SDO_TIMEOUT_MS);
+    void readFirmwareVersions();
+    void publishFirmwareVersionsParameter();
 };
 } // namespace juxie_ros2_control
